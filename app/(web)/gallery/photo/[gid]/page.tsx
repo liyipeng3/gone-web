@@ -29,13 +29,24 @@ export async function generateMetadata ({
   const photo = await getGalleryById(gid)
   if (!photo?.isPublic) return { title: '照片详情' }
 
+  const photoTitle = (photo.title ?? '').trim()
+  const title = photoTitle || '未命名照片'
+  const description = (photo.description ?? '').trim() || '查看照片详细信息和 EXIF 数据'
+  const url = `/gallery/photo/${photo.gid}`
+  const ossHost = process.env.OSS_BASE_HOST
+  const imageUrl = ossHost && photo.imagePath.startsWith(`https://${ossHost}/`)
+    ? `/_next/image?url=${encodeURIComponent(photo.imagePath)}&w=1200&q=80`
+    : photo.thumbnailPath ?? photo.imagePath
+
   return {
-    title: `${photo.title ?? '未命名照片'} - 相册`,
-    description: photo.description ?? '查看照片详细信息和 EXIF 数据',
+    title: `${title} - 相册`,
+    description,
+    alternates: { canonical: url },
     openGraph: {
-      title: photo.title ?? '未命名照片',
-      description: photo.description ?? '',
-      images: [photo.imagePath],
+      title,
+      description,
+      url,
+      images: [{ url: imageUrl, alt: photoTitle || '相册照片' }],
       type: 'website'
     }
   }
