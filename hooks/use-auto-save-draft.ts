@@ -37,10 +37,8 @@ interface UseAutoSaveDraftResult {
   lastSavedAt: Date | null
   /** 手动重试（保存失败后） */
   retry: () => void
-  /** 保存状态/时间的初始化入口：页面加载数据后调用，设定基线并跳过首次自动保存 */
-  initSavedAt: (updatedAt: Date | null) => void
-  /** 重置初始化标记（如发布/删除草稿后重新加载数据时） */
-  resetInitial: () => void
+  initSavedAt: (updatedAt: Date | null, loadedContent: DraftSnapshotContent) => void
+  publishLatest: (payload: DraftSnapshotContent, publish: () => Promise<void>) => Promise<void>
   /** 清除本地快照（如发布/删除草稿后） */
   clearSnapshot: () => void
   recoverySnapshot: DraftSnapshot | null
@@ -62,7 +60,8 @@ export const useAutoSaveDraft = ({
   enabled,
   onDraftCreated
 }: UseAutoSaveDraftParams): UseAutoSaveDraftResult => {
-  const isInitialRef = useRef(false)
+  const loadedContentRef = useRef<DraftSnapshotContent>()
+  const publishingRef = useRef(false)
   // 始终持有最新内容与“存在未保存改动”标记，供卸载/关闭页时的 flush 使用
   const contentRef = useRef<DraftSnapshotContent>(content)
   const pendingRef = useRef(false)
@@ -86,26 +85,27 @@ export const useAutoSaveDraft = ({
         onStart: () => {
           setStatus('saving')
         },
-        onResult: (res) => {
-          pendingRef.current = false
-          setStatus('saved')
-          setLastSavedAt(res?.updatedAt ? new Date(res.updatedAt) : new Date())
-          clearDraftSnapshot(cid)
+        onResult: (res, _seq, savedContent) => {
           if (res?.cid) {
             onDraftCreated?.(res.cid)
           }
+          if (draftContentDiffers(savedContent, contentRef.current)) return
+          pendingRef.current = false
+          setStatus('saved')
+          setLastSavedAt(res?.updatedAt ? new Date(res.updatedAt) : new Date())
+          if (!publishingRef.current) clearDraftSnapshot(cid)
         },
-        onError: () => {
-          setStatus('error')
+        onError: (_error, _seq, attemptedContent) => {
+          if (!draftContentDiffers(attemptedContent, contentRef.current)) setStatus('error')
         }
       }),
     [doSave, cid, onDraftCreated]
   )
 
   // 防抖 1.5s + maxWait 5s 兜底：命中后交给调度器串行发出
-  const { run: scheduleSave } = useRequest(
+  const { run: scheduleSave, cancel: cancelScheduledSave } = useRequest(
     async (payload: DraftSnapshotContent) => {
-      scheduler.schedule(payload)
+      if (!publishingRef.current) scheduler.schedule(payload)
     },
     {
       manual: true,
@@ -119,15 +119,12 @@ export const useAutoSaveDraft = ({
     contentRef.current = content
   }, [content])
 
-  // 内容变更：写本地快照 + 触发防抖保存（跳过初始化后的第一次）
+  // 只跳过从服务端加载的内容，避免误跳过发布后第一次编辑。
   useEffect(() => {
-    if (!enabled) {
-      return
-    }
-    if (!isInitialRef.current) {
-      isInitialRef.current = true
-      return
-    }
+    if (!enabled || publishingRef.current) return
+    const loadedContent = loadedContentRef.current
+    loadedContentRef.current = undefined
+    if (loadedContent && !draftContentDiffers(content, loadedContent)) return
 
     writeDraftSnapshot(cid, content)
     pendingRef.current = true
@@ -139,7 +136,7 @@ export const useAutoSaveDraft = ({
   // 页面关闭 / 切走时，尽力补发最后一次未保存内容（防丢）
   useEffect(() => {
     const flush = (): void => {
-      if (!pendingRef.current) return
+      if (publishingRef.current || !pendingRef.current) return
       const payload = contentRef.current
       if (!payload?.slug) return
       try {
@@ -162,19 +159,16 @@ export const useAutoSaveDraft = ({
   }, [cid])
 
   const retry = useCallback(() => {
-    if (!contentRef.current?.slug) return
+    if (publishingRef.current || !contentRef.current?.slug) return
     setStatus('saving')
     scheduler.schedule(contentRef.current)
   }, [scheduler])
 
-  const initSavedAt = useCallback((updatedAt: Date | null) => {
+  const initSavedAt = useCallback((updatedAt: Date | null, loadedContent: DraftSnapshotContent) => {
+    loadedContentRef.current = loadedContent
     setLastSavedAt(updatedAt)
     pendingRef.current = false
     setStatus('idle')
-  }, [])
-
-  const resetInitial = useCallback(() => {
-    isInitialRef.current = false
   }, [])
 
   const clearSnapshot = useCallback(() => {
@@ -182,6 +176,22 @@ export const useAutoSaveDraft = ({
     pendingRef.current = false
     setStatus('idle')
   }, [cid])
+
+  const publishLatest = useCallback(async (payload: DraftSnapshotContent, publish: () => Promise<void>) => {
+    if (publishingRef.current) throw new Error('正在发布')
+    publishingRef.current = true
+    try {
+      cancelScheduledSave()
+      contentRef.current = payload
+      pendingRef.current = true
+      writeDraftSnapshot(cid, payload)
+      await scheduler.scheduleAndWait(payload)
+      await publish()
+      clearSnapshot()
+    } finally {
+      publishingRef.current = false
+    }
+  }, [cancelScheduledSave, cid, scheduler, clearSnapshot])
 
   const detectRecovery = useCallback(
     (server: { content: DraftSnapshotContent, updatedAt: number }) => {
@@ -214,7 +224,7 @@ export const useAutoSaveDraft = ({
     lastSavedAt,
     retry,
     initSavedAt,
-    resetInitial,
+    publishLatest,
     clearSnapshot,
     recoverySnapshot,
     detectRecovery,

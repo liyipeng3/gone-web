@@ -260,7 +260,7 @@ const GalleryManagementGrid: React.FC<GalleryManagementGridProps> = ({
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4 mb-8">
         {items.map((item) => (
           <GalleryManagementItem
-            key={item.gid}
+            key={`${item.gid}:${item.imagePath}`}
             item={item}
             onEdit={handleEdit}
             onDelete={handleDelete}

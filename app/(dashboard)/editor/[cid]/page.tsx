@@ -1,5 +1,5 @@
 'use client'
-import React, { useCallback, useEffect, useMemo, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Input } from '@/components/ui/input'
 import { buttonVariants } from '@/components/ui/button'
 import Link from 'next/link'
@@ -61,6 +61,10 @@ const EditorPage: React.FC<EditorProps> = ({ params }) => {
   const [draft, setDraft] = useState<EditorDraft>({})
   const [confirmModalVisible, setConfirmModalVisible] = useState(false)
   const [categories, setCategories] = useState<Category[]>([])
+  const [publishLoading, setPublishLoading] = useState(false)
+  const [needsRefresh, setNeedsRefresh] = useState(false)
+  const publishInProgress = useRef(false)
+  const translationRevision = useRef(0)
 
   const content = useMemo(() => buildContent(draft), [draft])
   const enabled = Boolean(draft.slug)
@@ -77,7 +81,7 @@ const EditorPage: React.FC<EditorProps> = ({ params }) => {
     lastSavedAt,
     retry,
     initSavedAt,
-    resetInitial,
+    publishLatest,
     clearSnapshot,
     recoverySnapshot,
     detectRecovery,
@@ -96,10 +100,11 @@ const EditorPage: React.FC<EditorProps> = ({ params }) => {
     const editable: EditorDraft = res.draft?.cid
       ? { ...res.draft, slug: (res.draft.slug ?? '').slice(1) }
       : res
+    const loadedContent = buildContent(editable)
+    initSavedAt(editable.updatedAt ? new Date(editable.updatedAt) : null, loadedContent)
     setDraft(editable)
-    initSavedAt(editable.updatedAt ? new Date(editable.updatedAt) : null)
     return {
-      content: buildContent(editable),
+      content: loadedContent,
       updatedAt: editable.updatedAt ? new Date(editable.updatedAt).getTime() : 0
     }
   }, [params.cid, initSavedAt])
@@ -108,39 +113,77 @@ const EditorPage: React.FC<EditorProps> = ({ params }) => {
     run: deleteDraft,
     loading: deleteDraftLoading
   } = useRequest(async () => {
-    if (post.cid !== draft.cid) {
+    if (!publishInProgress.current && !needsRefresh && post.cid !== draft.cid) {
       await http.del(`/api/post/${post.cid}/draft`)
       clearSnapshot()
       await getData()
-      resetInitial()
     }
   }, {
     manual: true
   })
 
-  const {
-    run: publish,
-    loading: publishLoading
-  } = useRequest(async () => {
-    if (!draft.category) {
-      toast({
-        title: '请选择分类',
-        variant: 'destructive'
+  const translateTitle = useMemo(() => debounce((title: string) => {
+    const revision = translationRevision.current
+    void http.get<{ text?: string }>('/api/utils/translate', { q: title }).then(res => {
+      if (revision !== translationRevision.current || !res?.text) return
+      const slug = res.text.replaceAll(' ', '-').toLowerCase()
+      setDraft(d => d.title === title ? { ...d, slug } : d)
+    }).catch(() => {})
+  }, 1000), [])
 
-      })
+  useEffect(() => () => {
+    translateTitle.cancel()
+    translationRevision.current++
+  }, [translateTitle, params.cid])
+
+  const publish = async (): Promise<void> => {
+    const cid = post.cid
+    if (!cid || publishInProgress.current || needsRefresh || deleteDraftLoading) return
+    if (!content.category || !content.slug?.trim()) {
+      toast({ title: !content.category ? '请选择分类' : '请输入 Slug', variant: 'destructive' })
       return
     }
-    await http.post(`/api/post/${post.cid}/publish`)
-    clearSnapshot()
-    await getData()
-    resetInitial()
-    toast({
-      title: '发布成功',
-      variant: 'success'
-    })
-  }, {
-    manual: true
-  })
+
+    publishInProgress.current = true
+    setPublishLoading(true)
+    translateTitle.cancel()
+    translationRevision.current++
+    try {
+      let draftSaved = false
+      try {
+        await publishLatest(content, async () => {
+          draftSaved = true
+          await http.post(`/api/post/${cid}/publish`)
+        })
+      } catch (error) {
+        if (!draftSaved) {
+          toast({ title: '草稿保存失败，未发布', variant: 'destructive' })
+        } else if (error instanceof Error && 'status' in error) {
+          toast({ title: '发布失败，草稿已保存，可以重试', variant: 'destructive' })
+        } else {
+          setNeedsRefresh(true)
+          toast({ title: '发布结果未确认，请刷新编辑器核对', variant: 'destructive' })
+        }
+        return
+      }
+
+      try {
+        await getData()
+        toast({ title: '发布成功', variant: 'success' })
+      } catch {
+        setNeedsRefresh(true)
+        toast({ title: '已发布，请刷新编辑器', variant: 'success' })
+      }
+    } finally {
+      publishInProgress.current = false
+      setPublishLoading(false)
+    }
+  }
+
+  const editingLocked = publishLoading || needsRefresh
+  const lockEditorFields = useCallback((element: HTMLDivElement | null) => {
+    if (element) element.inert = editingLocked
+  }, [editingLocked])
 
   // 初始化：加载文章与分类，并检测本地是否存在更新的未保存快照
   useEffect(() => {
@@ -154,17 +197,6 @@ const EditorPage: React.FC<EditorProps> = ({ params }) => {
       detectRecovery(server)
     })()
   }, [params.cid])
-
-  const translateTitle = useCallback(debounce(({ title }) => {
-    void http.get<{ text?: string }>(`/api/utils/translate?q=${title}`).then(res => {
-      if (res) {
-        setDraft((post) => ({
-          ...post,
-          slug: res?.text?.replaceAll(' ', '-').toLowerCase()
-        }))
-      }
-    }).catch(() => {})
-  }, 1000), [])
 
   const onApplyRecovery = useCallback(() => {
     const recovered = applyRecovery()
@@ -189,6 +221,7 @@ const EditorPage: React.FC<EditorProps> = ({ params }) => {
         <button
           type="button"
           onClick={retry}
+          disabled={editingLocked}
           className="text-sm text-destructive underline underline-offset-2"
         >
           保存失败，点击重试
@@ -225,7 +258,7 @@ const EditorPage: React.FC<EditorProps> = ({ params }) => {
         </div>
         <div className="flex gap-5">
           <div>
-            <Select value={draft.category ?? undefined} onValueChange={(value) => {
+            <Select disabled={editingLocked} value={draft.category ?? undefined} onValueChange={(value) => {
               setDraft((post) => ({
                 ...post,
                 category: value
@@ -245,7 +278,7 @@ const EditorPage: React.FC<EditorProps> = ({ params }) => {
             </Select>
           </div>
           {
-            post.cid !== draft.cid && <button type="submit" onClick={() => {
+            post.cid !== draft.cid && <button disabled={editingLocked} type="submit" onClick={() => {
               setConfirmModalVisible(true)
             }} className={cn(buttonVariants({ variant: 'secondary' }))}>
               {deleteDraftLoading && (
@@ -257,9 +290,10 @@ const EditorPage: React.FC<EditorProps> = ({ params }) => {
 
           {
             (post?.draft?.cid != null || post.status !== 'publish')
-              ? <button type="submit" className={cn(buttonVariants())}
+              ? <button disabled={editingLocked || deleteDraftLoading || !post.cid}
+                        type="submit" className={cn(buttonVariants())}
                         onClick={() => {
-                          publish()
+                          void publish()
                         }}
               >
                 {publishLoading && (
@@ -272,7 +306,7 @@ const EditorPage: React.FC<EditorProps> = ({ params }) => {
 
         </div>
       </div>
-      <div className="py-4 gap-3 flex flex-col">
+      <div ref={lockEditorFields} className="py-4 gap-3 flex flex-col">
         <Input
           id="title"
           placeholder="标题"
@@ -283,9 +317,7 @@ const EditorPage: React.FC<EditorProps> = ({ params }) => {
               ...draft,
               title
             })
-            translateTitle({
-              title
-            })
+            translateTitle(title)
           }}
         />
         <Input placeholder="Slug" value={draft.slug} onChange={(e) => {
@@ -301,7 +333,7 @@ const EditorPage: React.FC<EditorProps> = ({ params }) => {
           })
         }}/>
       </div>
-      <div className="flex min-w-full w-full flex-1 py-4 gap-4">
+      <div ref={lockEditorFields} className="flex min-w-full w-full flex-1 py-4 gap-4">
         <Editor className="w-full min-w-full h-full focus:outline-0 min-h-[25rem]" value={draft.text ?? ''}
                 onChange={(value) => {
                   setDraft((draft) => ({

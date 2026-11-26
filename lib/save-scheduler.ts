@@ -23,10 +23,15 @@ export interface SaveSchedulerCallbacks<T, R> {
   onError?: (error: unknown, seq: number, payload: T) => void
 }
 
+interface SaveConfirmation<R> {
+  resolve: (result: R) => void
+  reject: (error: unknown) => void
+}
+
 export class SaveScheduler<T, R> {
   private seq = 0
   private inFlight = false
-  private pending?: { seq: number, payload: T }
+  private pending?: { seq: number, payload: T, confirmation?: SaveConfirmation<R> }
   private lastAppliedSeq = 0
 
   constructor (
@@ -39,7 +44,16 @@ export class SaveScheduler<T, R> {
    * 否则仅更新 pending，待当前请求结束后发出最新内容。
    */
   schedule (payload: T): void {
-    this.pending = { seq: ++this.seq, payload }
+    this.enqueue(payload)
+  }
+
+  async scheduleAndWait (payload: T): Promise<R> {
+    return await new Promise((resolve, reject) => { this.enqueue(payload, { resolve, reject }) })
+  }
+
+  private enqueue (payload: T, confirmation?: SaveConfirmation<R>): void {
+    this.pending?.confirmation?.reject(new Error('待保存的草稿已被替换'))
+    this.pending = { seq: ++this.seq, payload, confirmation }
     if (!this.inFlight) {
       void this.drain()
     }
@@ -60,16 +74,17 @@ export class SaveScheduler<T, R> {
    * 不发起请求，仅返回内容交由调用方（如 sendBeacon）处理。
    */
   flushNow (): T | undefined {
-    const payload = this.pending?.payload
+    const pending = this.pending
     this.pending = undefined
-    return payload
+    pending?.confirmation?.reject(new Error('待保存的草稿已移出队列'))
+    return pending?.payload
   }
 
   private async drain (): Promise<void> {
     this.inFlight = true
     try {
       while (this.pending) {
-        const { seq, payload } = this.pending
+        const { seq, payload, confirmation } = this.pending
         this.pending = undefined
 
         this.callbacks.onStart?.(seq, payload)
@@ -80,7 +95,9 @@ export class SaveScheduler<T, R> {
             this.lastAppliedSeq = seq
             this.callbacks.onResult?.(result, seq, payload)
           }
+          confirmation?.resolve(result)
         } catch (error) {
+          confirmation?.reject(error)
           this.callbacks.onError?.(error, seq, payload)
         }
       }

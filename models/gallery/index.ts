@@ -1,5 +1,5 @@
 import prisma from '@/lib/prisma'
-import type { gallery, Prisma } from '@prisma/client'
+import { Prisma, type gallery } from '@prisma/client'
 import { deleteFromOSS } from '@/lib/oss'
 import { cacheService, cacheKeys } from '@/lib/cache'
 
@@ -58,14 +58,40 @@ export interface GalleryQuery {
 
 // 创建相册项
 export async function createGalleryItem (data: GalleryCreateInput): Promise<gallery> {
-  const created = await prisma.gallery.create({
-    data: {
-      ...data,
-      tags: data.tags ? JSON.stringify(data.tags) : null
+  const tags = data.tags ? JSON.stringify(data.tags) : null
+
+  for (let retries = 0; ; retries++) {
+    const [available] = await prisma.$queryRaw<Array<{ gid: bigint }>>`
+      SELECT CASE
+        WHEN NOT EXISTS (SELECT 1 FROM gallery WHERE gid = 1) THEN 1
+        ELSE (
+          SELECT photo.gid + 1
+          FROM gallery AS photo
+          LEFT JOIN gallery AS occupied ON occupied.gid = photo.gid + 1
+          WHERE photo.gid > 0 AND occupied.gid IS NULL
+          ORDER BY photo.gid
+          LIMIT 1
+        )
+      END AS gid
+    `
+
+    try {
+      const created = await prisma.gallery.create({
+        data: { ...data, tags, gid: Number(available.gid) }
+      })
+      clearGalleryAggregateCaches()
+      return created
+    } catch (error) {
+      if (
+        retries >= 3 ||
+        !(error instanceof Prisma.PrismaClientKnownRequestError) ||
+        error.code !== 'P2002' ||
+        error.meta?.target !== 'PRIMARY'
+      ) {
+        throw error
+      }
     }
-  })
-  clearGalleryAggregateCaches()
-  return created
+  }
 }
 
 // 获取相册列表

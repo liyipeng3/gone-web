@@ -43,6 +43,68 @@ describe('SaveScheduler', () => {
     expect(save).toHaveBeenCalledTimes(2)
   })
 
+  it('等待最新快照保存成功后才允许发布', async () => {
+    const first = createDeferred<string>()
+    const latest = createDeferred<string>()
+    const save = vi.fn<(payload: string) => Promise<string>>()
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(latest.promise)
+    const publish = vi.fn()
+    const scheduler = new SaveScheduler(save)
+
+    scheduler.schedule('v1')
+    scheduler.schedule('v2')
+    const publishing = scheduler.scheduleAndWait('v3').then(publish)
+    expect(save.mock.calls).toEqual([['v1']])
+    expect(publish).not.toHaveBeenCalled()
+
+    first.resolve('saved-v1')
+    await flush()
+    expect(save.mock.calls).toEqual([['v1'], ['v3']])
+    expect(publish).not.toHaveBeenCalled()
+
+    latest.resolve('saved-v3')
+    await publishing
+    expect(publish).toHaveBeenCalledExactlyOnceWith('saved-v3')
+  })
+
+  it('旧请求失败后仍尝试保存最新快照，最新失败则不发布', async () => {
+    const first = createDeferred<string>()
+    const latest = createDeferred<string>()
+    const save = vi.fn<(payload: string) => Promise<string>>()
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(latest.promise)
+    const publish = vi.fn()
+    const scheduler = new SaveScheduler(save)
+    const latestError = new Error('latest save failed')
+
+    scheduler.schedule('v1')
+    const publishing = scheduler.scheduleAndWait('v2').then(publish)
+    const rejected = expect(publishing).rejects.toBe(latestError)
+    first.reject(new Error('first save failed'))
+    await flush()
+    expect(save.mock.calls).toEqual([['v1'], ['v2']])
+
+    latest.reject(latestError)
+    await rejected
+    expect(publish).not.toHaveBeenCalled()
+  })
+
+  it('移除排队的确认请求时结束等待，且不发送该请求', async () => {
+    const first = createDeferred<string>()
+    const save = vi.fn(async (_payload: string) => await first.promise)
+    const scheduler = new SaveScheduler(save)
+    scheduler.schedule('v1')
+    const replaced = expect(scheduler.scheduleAndWait('v2')).rejects.toBeInstanceOf(Error)
+    const cleared = expect(scheduler.scheduleAndWait('v3')).rejects.toBeInstanceOf(Error)
+
+    expect(scheduler.flushNow()).toBe('v3')
+    await Promise.all([replaced, cleared])
+    first.resolve('saved-v1')
+    await flush()
+    expect(save.mock.calls).toEqual([['v1']])
+  })
+
   it('过期响应丢弃：迟到的旧响应不会覆盖更新的结果', async () => {
     const applied: Array<{ result: string, seq: number }> = []
     const deferreds = [createDeferred<string>(), createDeferred<string>()]

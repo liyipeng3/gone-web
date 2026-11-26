@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { Prisma } from '@prisma/client'
 import {
   createGalleryItem,
   deleteGalleryItem,
@@ -6,6 +7,7 @@ import {
 } from '@/models/gallery'
 
 const mocks = vi.hoisted(() => ({
+  queryRaw: vi.fn(),
   create: vi.fn(),
   findUnique: vi.fn(),
   delete: vi.fn(),
@@ -18,6 +20,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock('@/lib/prisma', () => ({
   default: {
+    $queryRaw: mocks.queryRaw,
     gallery: {
       create: mocks.create,
       findUnique: mocks.findUnique,
@@ -46,13 +49,14 @@ vi.mock('@/lib/cache', () => ({
 
 describe('createGalleryItem', () => {
   beforeEach(() => {
-    mocks.create.mockResolvedValue({ gid: 1 })
+    mocks.queryRaw.mockReset().mockResolvedValue([{ gid: 2n }])
+    mocks.create.mockReset().mockResolvedValue({ gid: 2 })
   })
 
   it('serializes tags array to a JSON string', async () => {
     await createGalleryItem({ imagePath: 'a.jpg', tags: ['x', 'y'] })
     expect(mocks.create).toHaveBeenCalledWith({
-      data: expect.objectContaining({ tags: JSON.stringify(['x', 'y']) })
+      data: expect.objectContaining({ gid: 2, tags: JSON.stringify(['x', 'y']) })
     })
   })
 
@@ -61,6 +65,34 @@ describe('createGalleryItem', () => {
     expect(mocks.create).toHaveBeenCalledWith({
       data: expect.objectContaining({ tags: null })
     })
+  })
+
+  it('queries a fresh ID after another upload claims the same gid', async () => {
+    mocks.queryRaw.mockResolvedValueOnce([{ gid: 2n }]).mockResolvedValueOnce([{ gid: 4n }])
+    mocks.create.mockRejectedValueOnce(new Prisma.PrismaClientKnownRequestError('Duplicate entry', {
+      code: 'P2002',
+      clientVersion: '6.19.3',
+      meta: { target: 'PRIMARY' }
+    })).mockResolvedValueOnce({ gid: 4 })
+
+    await expect(createGalleryItem({ imagePath: 'a.jpg' })).resolves.toMatchObject({ gid: 4 })
+    expect(mocks.queryRaw).toHaveBeenCalledTimes(2)
+    expect(mocks.create).toHaveBeenNthCalledWith(2, {
+      data: expect.objectContaining({ gid: 4 })
+    })
+    expect(mocks.delMany).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not retry database errors unrelated to gid conflicts', async () => {
+    const error = new Prisma.PrismaClientKnownRequestError('Connection pool timeout', {
+      code: 'P2024',
+      clientVersion: '6.19.3'
+    })
+    mocks.create.mockRejectedValueOnce(error)
+
+    await expect(createGalleryItem({ imagePath: 'a.jpg' })).rejects.toBe(error)
+    expect(mocks.queryRaw).toHaveBeenCalledTimes(1)
+    expect(mocks.delMany).not.toHaveBeenCalled()
   })
 })
 
